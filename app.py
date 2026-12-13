@@ -6,7 +6,9 @@ Run:  streamlit run app.py
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
+import json
 import os
 import re
 import uuid
@@ -41,6 +43,7 @@ from homework_material import (
 )
 from curriculum import CURRICULUM_FILE, course_name
 import homework_progress as progress_store
+import user_store
 from homework_images import question_images
 from math_rendering import fix_math
 from citation_display import expand_citations
@@ -461,6 +464,7 @@ UI_TEXT = {
         "model_error": "⚠️ Model error",
         "model_error_answer": "⚠️ **Model error:** {error}",
         "missing_credentials": "The selected provider is missing an API key. Add it in the sidebar or switch providers.",
+        "bad_key_characters": "The API key contains non-English characters. Check that the keyboard was set to English, or copy the key again from the provider's website.",
     },
     "he": {
         "tagline": "מורה פרטי המבוסס על חומר הקורס",
@@ -526,6 +530,7 @@ UI_TEXT = {
         "model_error": "⚠️ שגיאת מודל",
         "model_error_answer": "⚠️ **שגיאת מודל:** {error}",
         "missing_credentials": "לספק שנבחר חסר מפתח API. יש להוסיף אותו בסרגל הצד או לבחור ספק אחר.",
+        "bad_key_characters": "מפתח ה-API מכיל תווים שאינם באנגלית. ודאו שהמקלדת הייתה באנגלית בזמן ההקלדה, או העתיקו את המפתח שוב מאתר הספק.",
     },
 }
 
@@ -682,16 +687,6 @@ def checkpoint_homework():
         }
 
 
-def save_homework():
-    code = st.session_state.get("hw_resume_code") or progress_store.new_code()
-    progress = st.session_state.hw_progress
-    if st.session_state.get("hw_last_saved") != progress:
-        progress_store.write_progress(code, progress)
-        st.session_state.hw_last_saved = copy.deepcopy(progress)
-    st.session_state.hw_resume_code = code
-    return code
-
-
 def update_homework_completion(assignment_key, number, widget_key):
     completed = st.session_state.hw_progress["completed"][assignment_key]
     if st.session_state[widget_key] and number not in completed:
@@ -700,24 +695,32 @@ def update_homework_completion(assignment_key, number, widget_key):
         completed.remove(number)
 
 
-pending_resume = st.session_state.pop("hw_pending_resume", None)
-if pending_resume:
-    code, loaded = pending_resume
+# ── Student accounts ───────────────────────────────────────────────────────
+# A signed-in student's chats (Learn and Homework), homework progress and API
+# keys are saved on the server automatically. No resume codes, no backup files.
+pending_load = st.session_state.pop("account_pending_load", None)
+if pending_load:
+    loaded, saved_keys, saved_settings = pending_load
+    current = st.session_state.get("hw_progress") or {}
+    # Chats started before signing in are kept and added to the account
+    # (empty placeholder chats must not overwrite saved ones).
+    loaded["conversations"].update({cid: chat for cid, chat in current.get("conversations", {}).items()
+                                    if chat.get("display")})
+    loaded["completed"].update(current.get("completed", {}))
     st.session_state.hw_progress = loaded
-    if code is None:
-        st.session_state.pop("hw_resume_code", None)
-        st.session_state.pop("hw_last_saved", None)
-    else:
-        st.session_state.hw_resume_code = code
-        st.session_state.hw_last_saved = copy.deepcopy(loaded)
-    st.session_state.save_hw_progress = code is not None
-    st.session_state.save_hw_widget = code is not None
-    st.session_state.pop("hw_chat_key", None)
-    st.session_state.pop("ctx", None)
+    st.session_state.remember_api_keys = saved_settings.get("remember_api_keys", True)
+    for name, value in saved_keys.items():
+        if not st.session_state.get(name):
+            st.session_state[name] = value
+    # Reopen the page the student was on last time.
+    if loaded.get("learn_tutorial") in meta:
+        st.session_state.learn_tutorial = loaded["learn_tutorial"]
+    if SHOW_HOMEWORK_MODE and loaded.get("mode") in ("learn", "homework"):
+        st.session_state.study_mode = loaded["mode"]
     st.session_state.hw_restore_selection = True
-    for key in list(st.session_state):
-        if key.startswith("done_"):
-            del st.session_state[key]
+    st.session_state.pop("ctx", None)  # reload the chat for the current page
+    st.session_state.pop("hw_chat_key", None)  # don't checkpoint the empty guest chat over it
+    st.session_state.pop("account_saved", None)
 checkpoint_homework()
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -762,6 +765,54 @@ with st.sidebar:
         )
 
     st.caption(t("tagline"))
+    account_box = st.container()
+    with account_box:
+        account = st.session_state.get("account")
+        if account:
+            st.caption(("👤 מחובר/ת בתור " if ui_is_he else "👤 Signed in as ") + account[0])
+            if st.button("התנתקות" if ui_is_he else "Sign out", key="sign_out"):
+                for key in [*user_store.KEY_FIELDS, "account", "account_saved", "hw_progress",
+                            "display", "history", "ctx", "active_homework_problems",
+                            "quiz_chunks", "followup_chunks", "remember_api_keys"]:
+                    st.session_state.pop(key, None)
+                st.rerun()
+        else:
+            with st.expander("👤 כניסה לשמירת השיחות" if ui_is_he else "👤 Sign in to save your chats",
+                             expanded=True):
+                login_name = st.text_input("שם משתמש" if ui_is_he else "Username", key="login_name")
+                login_password = st.text_input("סיסמה" if ui_is_he else "Password",
+                                               type="password", key="login_password")
+                sign_in_col, sign_up_col = st.columns(2)
+                action = ("sign_in" if sign_in_col.button("כניסה" if ui_is_he else "Sign in",
+                                                          key="sign_in")
+                          else "sign_up" if sign_up_col.button("הרשמה" if ui_is_he else "Create account",
+                                                               key="sign_up") else None)
+                if action:
+                    try:
+                        name = user_store.normalize_username(login_name)
+                        secret = (user_store.sign_in if action == "sign_in"
+                                  else user_store.create_account)(name, login_password)
+                        st.session_state.account_pending_load = user_store.load(name, secret)
+                    except user_store.AccountError as exc:
+                        st.error({
+                            "bad_username": "שם משתמש: 3-40 אותיות, ספרות, _ . -" if ui_is_he
+                            else "Username: 3-40 letters, digits, _ . -",
+                            "short_password": f"הסיסמה צריכה לפחות {user_store.MIN_PASSWORD} תווים" if ui_is_he
+                            else f"The password needs at least {user_store.MIN_PASSWORD} characters",
+                            "taken": "שם המשתמש תפוס. בחרו שם אחר או היכנסו." if ui_is_he
+                            else "That username is taken. Choose another or sign in.",
+                            "wrong_login": "שם משתמש או סיסמה שגויים" if ui_is_he
+                            else "Wrong username or password",
+                        }.get(str(exc), str(exc)))
+                    except user_store.StorageError:
+                        st.error("שמירת החשבונות אינה זמינה כרגע." if ui_is_he
+                                 else "Account storage is unavailable right now.")
+                    else:
+                        st.session_state.account = (name, secret)
+                        st.session_state.pop("login_password", None)
+                        st.rerun()
+                st.caption("השיחות, ההתקדמות ומפתח ה-API יישמרו בחשבון שלכם." if ui_is_he
+                           else "Your chats, homework progress and API key are saved to your account.")
     st.divider()
 
     if SHOW_HOMEWORK_MODE:
@@ -785,7 +836,7 @@ with st.sidebar:
                 meta[tutorial].get("display_name", tutorial),
                 ui_lang,
             ),
-            index=0,
+            key="learn_tutorial",
         )
         week = rag.tutorial_week(sel)
         display_name = localized_title(sel, meta[sel].get("display_name", sel), ui_lang)
@@ -794,47 +845,6 @@ with st.sidebar:
         progress = st.session_state.hw_progress
         if st.session_state.get("ctx", (None,))[0] == "learn" and progress.get("assignment"):
             st.session_state.hw_restore_selection = True
-        st.session_state.setdefault("save_hw_widget", st.session_state.get("save_hw_progress", False))
-        st.toggle("שמירת התקדמות לפעם הבאה" if ui_is_he else "Save progress for next session",
-                  key="save_hw_widget",
-                  on_change=lambda: st.session_state.update(
-                      save_hw_progress=st.session_state.save_hw_widget))
-        save_status = st.container()
-        with st.expander("פתיחת התקדמות שמורה" if ui_is_he else "Resume saved progress"):
-            resume_code = st.text_input("קוד חזרה" if ui_is_he else "Resume code", type="password")
-            if st.button("פתיחה" if ui_is_he else "Resume"):
-                try:
-                    loaded = progress_store.read_progress(resume_code.strip())
-                except (FileNotFoundError, ValueError, TypeError):
-                    st.error("לא ניתן לפתוח את הקוד הזה." if ui_is_he else "Could not open that resume code.")
-                except OSError:
-                    st.error("אחסון ההתקדמות אינו זמין כעת." if ui_is_he else "Progress storage is currently unavailable.")
-                else:
-                    st.session_state.hw_pending_resume = (resume_code.strip(), loaded)
-                    st.rerun()
-            st.caption("הורידו גיבוי כדי להמשיך במכשיר או בשרת אחר."
-                       if ui_is_he else "Download a backup to continue on another device or server.")
-            backup_download = st.empty()
-            backup = st.file_uploader("קובץ גיבוי" if ui_is_he else "Progress backup", type=["json"])
-            if backup is not None and st.button("פתיחת גיבוי" if ui_is_he else "Restore backup"):
-                try:
-                    if backup.size > progress_store.BACKUP_LIMIT:
-                        raise ValueError("Backup is too large")
-                    loaded = progress_store.decode_progress(backup.getvalue())
-                except (ValueError, RecursionError):
-                    st.error("לא ניתן לפתוח את הגיבוי." if ui_is_he else "Could not open that progress backup.")
-                else:
-                    st.session_state.hw_pending_resume = (None, loaded)
-                    st.rerun()
-        if st.session_state.get("hw_resume_code") and not st.session_state.get("save_hw_progress", False):
-            try:
-                progress_store.delete_progress(st.session_state.hw_resume_code)
-                st.session_state.pop("hw_resume_code", None)
-                st.session_state.pop("hw_last_saved", None)
-            except OSError:
-                st.error("Could not delete saved progress. / לא ניתן למחוק התקדמות שמורה.")
-        st.caption("הכיבוי מוחק את העותק השמור בשרת."
-                   if ui_is_he else "Turning saving off deletes the server copy.")
         hw_ids = sorted(homework, key=lambda key: homework[key].get("week", 0))
         if not hw_ids:
             st.info("No homework assignments are available. / אין מטלות זמינות.")
@@ -949,6 +959,14 @@ with st.sidebar:
         api_key = os.getenv("OPENAI_API_KEY", "") or st.text_input(
             t("openai_key"), type="password", placeholder="sk-…", key="openai_key")
 
+    st.session_state.setdefault("remember_api_keys", True)
+    if st.session_state.get("account"):
+        st.toggle("לזכור את מפתח ה-API בחשבון שלי" if ui_is_he else "Remember API key in my account",
+                  key="remember_api_keys",
+                  help=("המפתח נשמר מוצפן עם הסיסמה שלכם; השרת לא יכול לקרוא אותו בלעדיה."
+                        if ui_is_he else "Saved encrypted with your password; the server cannot "
+                        "read it without your password."))
+
     with st.expander("🌐 Hebrew / עברית"):
         if not CLOUD_DEMO:
             st.caption("מודלי תרגום מקומיים זמינים לבדיקה" if ui_is_he
@@ -1017,7 +1035,8 @@ with st.sidebar:
             if translation_provider in {"auto", "openai"} and not translation_api_key:
                 translation_api_key = st.text_input(t("openai_key"), type="password",
                                                     key="translation_openai_key")
-        st.caption("עברית → English → tutor → English → עברית")
+        st.caption("OpenAI / OpenRouter / GitHub: עונים ישירות בעברית · answer directly in Hebrew. "
+                   "Ollama: עברית → English → tutor → English → עברית")
 
     with st.expander(t("retrieval")):
         k_val = st.slider(t("passages"), 2, 8, 4)
@@ -1044,6 +1063,16 @@ with st.sidebar:
         st.session_state.pop("followup_chunks", None)
         checkpoint_homework()
         st.rerun()
+    if st.session_state.get("account") and st.button(
+            "מחיקת כל השיחות השמורות" if ui_is_he else "Delete all saved chats",
+            use_container_width=True):
+        st.session_state.hw_progress = {"conversations": {}, "completed": {}}
+        for key in ("display", "history", "active_homework_problems", "quiz_chunks", "followup_chunks"):
+            st.session_state.pop(key, None)
+        for key in [k for k in st.session_state if k.startswith("done_")]:
+            del st.session_state[key]
+        st.session_state.pop("ctx", None)
+        st.rerun()
     st.caption(
         t(
             "index_stats",
@@ -1063,37 +1092,41 @@ if st.session_state.get("ctx") != ctx_key:
     st.session_state.active_homework_problems = []
     st.session_state.quiz_chunks = []
     st.session_state.followup_chunks = []
+    # Every page (a Learn tutorial or a Homework question) has its own saved chat.
     st.session_state.hw_chat_key = (progress_store.context_id(
-        sel, selected_problem, homework[sel].get("pdf_sha256", ""), list(topics)) if is_hw else None)
+        sel, selected_problem, homework[sel].get("pdf_sha256", ""), list(topics)) if is_hw
+        else progress_store.context_id(sel, 0, "learn", list(topics)))
+    saved = st.session_state.hw_progress.get("conversations", {}).get(st.session_state.hw_chat_key, {})
+    st.session_state.display = copy.deepcopy(saved.get("display", []))
+    st.session_state.history = [
+        (HumanMessage if m["role"] == "user" else AIMessage)(m["content"])
+        for m in saved.get("history", [])]
     if is_hw:
-        saved = st.session_state.hw_progress.get("conversations", {}).get(st.session_state.hw_chat_key, {})
-        st.session_state.display = copy.deepcopy(saved.get("display", []))
-        st.session_state.history = [
-            (HumanMessage if m["role"] == "user" else AIMessage)(m["content"])
-            for m in saved.get("history", [])]
         st.session_state.active_homework_problems = [selected_problem]
 
 checkpoint_homework()
 
-if is_hw:
-    if st.session_state.get("save_hw_progress"):
+st.session_state.hw_progress["mode"] = mode
+if not is_hw:
+    st.session_state.hw_progress["learn_tutorial"] = sel
+account = st.session_state.get("account")
+if account:
+    remember_keys = st.session_state.get("remember_api_keys", True)
+    saved_keys = ({name: st.session_state.get(name, "") for name in user_store.KEY_FIELDS}
+                  if remember_keys else {})
+    snapshot = hashlib.sha256(json.dumps(
+        [st.session_state.hw_progress, saved_keys, remember_keys],
+        sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+    if st.session_state.get("account_saved") != snapshot:
         try:
-            code = save_homework()
-        except OSError:
-            save_status.warning("לא ניתן לשמור התקדמות כרגע. אפשר להוריד גיבוי."
-                                if ui_is_he else "Could not save progress. You can download a backup.")
-        else:
-            save_status.caption("שמרו את הקוד. כל מי שמחזיק בו יכול לפתוח את ההתקדמות."
-                                if ui_is_he else "Keep this code. Anyone with it can open this progress.")
-            save_status.code(code, language=None)
-    backup_data = progress_store.encode_progress(st.session_state.hw_progress).encode("utf-8")
-    if len(backup_data) <= progress_store.BACKUP_LIMIT:
-        backup_download.download_button(
-            "הורדת גיבוי" if ui_is_he else "Download progress backup",
-            data=backup_data, file_name="tutor-homework-progress.json", mime="application/json",
-        )
-    else:
-        backup_download.caption("הגיבוי גדול מ־10 MB." if ui_is_he else "Progress exceeds the 10 MB backup limit.")
+            user_store.save(account[0], account[1], st.session_state.hw_progress, saved_keys,
+                            {"remember_api_keys": remember_keys})
+            st.session_state.account_saved = snapshot
+        except (user_store.StorageError, user_store.AccountError):
+            account_box.warning("לא ניתן לשמור כרגע. ננסה שוב בהודעה הבאה." if ui_is_he
+                                else "Could not save right now. It will retry with your next message.")
+
+if is_hw:
     st.subheader(f"{display_name} · " + (f"שאלה {selected_problem}" if ui_is_he else f"Question {selected_problem}"))
     st.caption(("עמודים בקובץ: " if ui_is_he else "PDF pages: ") +
                ", ".join(map(str, selected_statement.get("pages", []))))
@@ -1182,14 +1215,19 @@ if question and not (is_hw and homework[sel].get("source_error")):
     # controls the static UI text (labels, buttons, placeholders) via t().
     message_lang = "he" if q_is_he else "en"
     mt = lambda key, **values: ui_text(message_lang, key, **values)
+    # Cloud models answer a Hebrew question directly in Hebrew. Only a short English
+    # search phrase is made in the background (the course notes are English), and
+    # if that fails the answer still goes ahead.
+    native_he = q_is_he and rag.answers_hebrew_natively(provider)
 
     try:
         llm = get_llm_cached(provider, model, api_key)
-    except Exception:
+    except Exception as exc:
         with st.chat_message("user", avatar="🧑‍🎓"):
             render_md(st, question, rtl=q_is_he)
         with st.chat_message("assistant", avatar="🎓"):
-            answer = mt("model_error_answer", error=mt("missing_credentials"))
+            answer = mt("model_error_answer", error=mt(
+                "bad_key_characters" if isinstance(exc, rag.ApiKeyError) else "missing_credentials"))
             render_md(st, answer, rtl=rag.is_hebrew(answer))
         st.stop()
 
@@ -1201,7 +1239,8 @@ if question and not (is_hw and homework[sel].get("source_error")):
         translator_setup_error = None
     except Exception as exc:
         dedicated_translation_llm = None
-        translator_setup_error = exc
+        # With direct Hebrew answers the translator only helps search; never block on it.
+        translator_setup_error = None if native_he else exc
     primary_translation_llm = dedicated_translation_llm or llm
     fallback_translation_llm = (
         llm if translation_provider == "auto" and dedicated_translation_llm is not None
@@ -1244,7 +1283,19 @@ if question and not (is_hw and homework[sel].get("source_error")):
             clarification = homework_clarification(homework[sel], contextual_question) or clarification
 
         with status:
-            if q_is_he and translation_error is None and not is_future and not clarification and not wrong_mode:
+            if native_he and not is_future and not clarification and not wrong_mode:
+                # Background English search phrase only; the student never waits on a
+                # visible translation step and a failure here is not an error.
+                try:
+                    query_en = rag.translate(question, "en", primary_translation_llm)
+                except Exception:
+                    try:
+                        query_en = (rag.translate(question, "en", llm)
+                                    if primary_translation_llm is not llm else None)
+                    except Exception:
+                        query_en = None
+                    query_en = query_en or rag.hebrew_search_fallback(question)
+            elif q_is_he and translation_error is None and not is_future and not clarification and not wrong_mode:
                 status.update(label=mt("translating_question"))
                 try:
                     query_en = rag.translate_with_fallback(
@@ -1353,11 +1404,16 @@ if question and not (is_hw and homework[sel].get("source_error")):
                 sys_prompt = rag.quiz_system_prompt(week, display_name, topics, context)
             else:
                 sys_prompt = rag.tutor_system_prompt(week, display_name, topics, context)
+            if native_he:
+                sys_prompt += rag.HEBREW_ANSWER_RULE
+            # The model sees the student's own words; the English search phrase is
+            # attached as an interpretation when it differs.
+            user_message = rag.question_message(question if native_he else query_en, interpreted_question)
 
             messages = (
                 [SystemMessage(sys_prompt)]
                 + trimmed_history(st.session_state.history)
-                + [HumanMessage(rag.question_message(query_en, interpreted_question))]
+                + [HumanMessage(user_message)]
             )
 
             status.update(label=mt("formulating"))
@@ -1378,7 +1434,15 @@ if question and not (is_hw and homework[sel].get("source_error")):
             blocked_tutorial = 0
             solution_leaked = False
             try:
-                if is_hw and homework_content_request(interpreted_question):
+                if is_hw and homework_content_request(interpreted_question) and native_he:
+                    answer_en = (
+                        "קראו את תמונת השאלה המקורית למעלה; היא שומרת על הנוסחאות והאיורים מהקובץ. "
+                        "אפשר גם להוריד את קובץ המטלה מהתפריט בצד.\n\n"
+                        + "\n".join(f"שאלה {p['number']} (Assignment {i})"
+                                    for i, p in enumerate(assignment_sources, 1))
+                        + "\n\nספרו לי מה כבר ניסיתם, ואוכל לעזור עם רמז.")
+                    rag.validate_citations(answer_en, len(hits), len(assignment_sources))
+                elif is_hw and homework_content_request(interpreted_question):
                     answer_en = (
                         "Read the original question image above; it preserves the PDF's formulas and diagrams. "
                         "You can also download the assignment PDF from the sidebar.\n\n"
@@ -1392,7 +1456,8 @@ if question and not (is_hw and homework[sel].get("source_error")):
                                    for i, p in enumerate(assignment_sources, 1)}}
                     answer_en = fix_math(rag.generate_scoped_answer(
                         llm, messages, retriever, week, len(hits), len(assignment_sources),
-                        retry_citations=True, is_homework=is_hw, evidence=evidence))
+                        retry_citations=True, is_homework=is_hw, evidence=evidence,
+                        named_topics_only=native_he or bool(is_hw and assignment_sources)))
             except rag.FutureMaterialError as exc:
                 blocked_tutorial = exc.tutorial
             except rag.SolutionLeakError:
@@ -1422,6 +1487,12 @@ if question and not (is_hw and homework[sel].get("source_error")):
                 answer = mt("model_error_answer", error=details)
                 render_md(slot, answer, rtl=rag.is_hebrew(answer))
                 status.update(label=mt("model_error"), state="error", expanded=False)
+            elif native_he:
+                answer = rag.localize_citations(answer_en, "he")
+                render_md(slot, answer, rtl=True, citations=citation_sources)
+                history_ready = True
+                status.update(label=mt("answered", count=len(hits), week=week),
+                              state="complete", expanded=False)
             elif q_is_he:
                 status.update(label=mt("translating_answer"))
                 try:
@@ -1491,8 +1562,7 @@ if question and not (is_hw and homework[sel].get("source_error")):
             shown = ', '.join(str(p['number']) for p in assignment_sources)
             history_answer = (f"Displayed the exact PDF statements for problems {shown} "
                               "of the selected assignment and offered to work through them.")
-        st.session_state.history += [
-            HumanMessage(rag.question_message(query_en, interpreted_question)), AIMessage(history_answer)]
+        st.session_state.history += [HumanMessage(user_message), AIMessage(history_answer)]
     elif decision_status != "greeting":
         # A refused or failed turn ends the topic; "I don't understand" must not
         # silently continue an answer from before it. Small talk keeps the topic.
@@ -1508,9 +1578,4 @@ if question and not (is_hw and homework[sel].get("source_error")):
         },
     ]
     checkpoint_homework()
-    if is_hw and st.session_state.get("save_hw_progress"):
-        try:
-            save_homework()
-        except OSError:
-            pass  # The rerun retries the write and shows the result in the sidebar.
-    st.rerun()
+    st.rerun()  # the next run saves the new messages in the browser

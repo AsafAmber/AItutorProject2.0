@@ -11,6 +11,7 @@ db/chunks.jsonl
 
 # Private, opt-in homework progress
 db/homework_progress/
+db/user_data/
 .pip-tmp/
 
 # Streamlit credentials (the placeholder template is safe to track)

@@ -69,6 +69,29 @@ Remote names differ per machine: on the second machine (cloned fresh)
   that look mathy (LaTeX command, caret exponent, `f(n)=` pattern) — don't
   remove this or trust the prompt instruction alone.
 
+## Professor feedback fixes (2026-12-13)
+
+- **Cloud models answer Hebrew directly** (`rag.answers_hebrew_natively`, providers
+  openai/openrouter/github; `NATIVE_HEBREW=0` turns it off). Only a background
+  English *search phrase* is made (retrieval is English-only); if it fails,
+  `hebrew_search_fallback` is used and the answer still goes ahead. The scope
+  check on a Hebrew reply is `named_future_topic` only (`named_topics_only=True`),
+  since the English embedding model can't judge Hebrew. Ollama keeps the old
+  translate-in/translate-out pipeline.
+- **API keys are cleaned** (`rag.clean_api_key`): whitespace and invisible
+  direction marks removed; non-ASCII left over raises `ApiKeyError`. This was the
+  professor's `UnicodeEncodeError: 'ascii' codec` (HTTP header = "Bearer " + key).
+- **Selected homework problem skips the embedding scope veto** in
+  `prepare_retrieval`; curated `problem_topics` + named topics decide. HW1 Q5
+  (degree sequences) was blocked as week 6 because "subtract 1 from each degree"
+  resembles Tutorial 6's indegree/topological-sort text.
+- **Student accounts** (`user_store.py`) replace resume codes/backups in the UI:
+  username + password (scrypt hash), chats for Learn *and* Homework, homework
+  progress, and API keys encrypted with a key derived from the password.
+  PostgreSQL via `TUTOR_DATABASE_URL` (needed on Streamlit Cloud), else files in
+  `db/user_data/`. `homework_progress.py` resume-code functions are no longer
+  used by the UI.
+
 ## Course-builder data audit (resolved 2026-10-10)
 
 - **Huffman coding / prefix-free codes in week 2 is CORRECT** for this course:
