@@ -305,12 +305,16 @@ def prepare_retrieval(question: str, week: int, retriever, homework: dict | None
     if statements and homework_content_request(question):
         return RetrievalDecision("answer", normalized_question=question, assignment_count=len(statements))
     query = homework_retrieval_query(homework, question) if homework is not None else question
-    is_future, required = retriever.scope_check(question, week)
-    if not is_future and statements:
-        # PDF wording is evidence, not a request for every algorithm it resembles.
-        # Check the curated problem prerequisites instead of scope-scoring the PDF.
+    if statements:
+        # A selected homework problem is already assigned to this week. A student's own
+        # work on it (e.g. "v1 has edges to v2, v3") often *sounds* like later graph
+        # lessons to the embedding model, which wrongly blocked HW1 problem 5. The
+        # question was already checked above for explicitly named later topics; here
+        # use the curated problem prerequisites, not fuzzy similarity.
         required = named_future_topic(', '.join(problem_topic_names(homework, question)), week)
         is_future = bool(required)
+    else:
+        is_future, required = retriever.scope_check(question, week)
     if is_future:
         return RetrievalDecision("future", future_week=required, normalized_question=question)
     candidates = retriever.retrieve(query, max_tutorial=week, k=k, mode=mode)
@@ -456,7 +460,8 @@ def attribute_sources(answer: str, evidence: dict[str, str]) -> list[str]:
 def generate_scoped_answer(llm, messages: list, retriever, week: int,
                            source_count: int | None = None, assignment_count: int = 0,
                            retry_citations: bool = False, is_homework: bool = False,
-                           evidence: dict[str, str] | None = None) -> str:
+                           evidence: dict[str, str] | None = None,
+                           named_topics_only: bool = False) -> str:
     """Buffer and validate generation; callers must never display unchecked tokens.
 
     Each check gets one corrective regeneration before failing: later-week material
@@ -468,9 +473,18 @@ def generate_scoped_answer(llm, messages: list, retriever, week: int,
     """
     from langchain_core.messages import AIMessage, HumanMessage
 
+    def scope(reply):
+        # named_topics_only: the embedding model is English-only (useless on a Hebrew
+        # reply), and on a selected homework problem it confuses the problem's own
+        # vocabulary with later lessons. Explicitly named later topics are still blocked.
+        if named_topics_only:
+            required = named_future_topic(reply, week)
+            return bool(required), required
+        return retriever.scope_check(reply, week)
+
     def checked(candidate_messages):
         reply = split_grouped_citations(_generate(llm, candidate_messages))
-        return reply, retriever.scope_check(reply, week)
+        return reply, scope(reply)
 
     answer, (is_future, tutorial) = checked(messages)
     if is_future:
@@ -873,6 +887,59 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_DEFAULT_MODEL = "anthropic/claude-haiku-5.5"
 
 
+class ApiKeyError(ValueError):
+    """The API key contains characters that can never be part of a real key."""
+
+
+def clean_api_key(key: str | None) -> str:
+    """Remove spaces and invisible marks that copy/paste often adds to a key.
+
+    HTTP headers must be plain ASCII. A key typed with a Hebrew keyboard layout,
+    or pasted from a right-to-left page (which adds invisible direction marks),
+    used to crash deep inside the HTTP client with
+    "UnicodeEncodeError: 'ascii' codec can't encode characters". Strip what is
+    safe to strip, and fail early with a clear error for anything else.
+    """
+    if not key:
+        return ""
+    cleaned = "".join(ch for ch in key
+                      if not ch.isspace() and unicodedata.category(ch) != "Cf")
+    if not cleaned.isascii():
+        raise ApiKeyError(
+            "The API key contains non-English characters. Check that the keyboard "
+            "was set to English when typing it, or copy it again from the provider's website.")
+    return cleaned
+
+
+# Cloud chat models read and write Hebrew well, so they answer Hebrew questions
+# directly instead of the question -> English -> answer -> Hebrew round trip.
+# Local Ollama models keep the translation pipeline (small models are weak in Hebrew).
+NATIVE_HEBREW_PROVIDERS = {"openai", "openrouter", "github"}
+
+
+def answers_hebrew_natively(provider: str | None) -> bool:
+    if os.getenv("NATIVE_HEBREW", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return (provider or os.getenv("LLM_PROVIDER", "ollama")).lower() in NATIVE_HEBREW_PROVIDERS
+
+
+def hebrew_search_fallback(question: str) -> str:
+    """Search text when the background English search phrase could not be made.
+
+    Retrieval is English-only, so add the English names of any course topics the
+    Hebrew question names (from the curriculum's Hebrew aliases).
+    """
+    names = list(dict.fromkeys(m['name'] for m in topic_mentions(question) if not m['excluded']))
+    return question + ("\n" + ", ".join(names) if names else "")
+
+
+HEBREW_ANSWER_RULE = (
+    "\n\nLANGUAGE: The student wrote in Hebrew. Write your whole reply in clear, natural "
+    "Hebrew, using the standard Hebrew terms of the course. Keep math, code and the citation "
+    "labels exactly as given, in English: (Source N) and (Assignment N)."
+)
+
+
 def get_llm(streaming: bool = True, provider: str | None = None, model: str | None = None,
             api_key: str | None = None, max_tokens: int | None = None,
             timeout: float | None = None):
@@ -882,6 +949,7 @@ def get_llm(streaming: bool = True, provider: str | None = None, model: str | No
     request timeout stops a stalled server from hanging the UI.
     """
     provider = (provider or os.getenv("LLM_PROVIDER", "ollama")).lower()
+    api_key = clean_api_key(api_key) or None
     temperature = float(os.getenv("LLM_TEMPERATURE", "0.2"))
     max_tokens = max_tokens or int(os.getenv("LLM_MAX_TOKENS", "1200"))
     timeout = timeout or float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
@@ -903,7 +971,7 @@ def get_llm(streaming: bool = True, provider: str | None = None, model: str | No
     if provider == "github":
         return ChatOpenAI(
             model=model or os.getenv("GITHUB_MODEL", "openai/gpt-4o-mini"),
-            api_key=api_key or os.getenv("GITHUB_TOKEN", ""),
+            api_key=api_key or clean_api_key(os.getenv("GITHUB_TOKEN", "")),
             base_url="https://models.github.ai/inference", **common,
         )
     if provider == "compatible":
@@ -913,7 +981,7 @@ def get_llm(streaming: bool = True, provider: str | None = None, model: str | No
             base_url=os.getenv("LLM_BASE_URL", "http://localhost:1234/v1"), **common,
         )
     if provider == "openrouter":
-        api_key = api_key or os.getenv("OPENROUTER_API_KEY", "")
+        api_key = api_key or clean_api_key(os.getenv("OPENROUTER_API_KEY", ""))
         if not api_key:
             raise ValueError("OpenRouter requires OPENROUTER_API_KEY")
         return ChatOpenAI(
@@ -922,7 +990,8 @@ def get_llm(streaming: bool = True, provider: str | None = None, model: str | No
         )
     return ChatOpenAI(  # provider == "openai"
         model=model or os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-        **({"api_key": api_key} if api_key else {}), **common,
+        **({"api_key": api_key or clean_api_key(os.getenv("OPENAI_API_KEY", ""))}
+           if api_key or os.getenv("OPENAI_API_KEY") else {}), **common,
     )
 
 
@@ -979,8 +1048,9 @@ def get_translation_llm(provider: str | None = None, model: str | None = None,
     selection never uses a paid provider. None means use the tutoring model.
     """
     provider = (provider or os.getenv("TRANSLATION_PROVIDER", "auto")).lower()
+    api_key = clean_api_key(api_key) or None
     if provider == "openrouter":
-        api_key = api_key or os.getenv("OPENROUTER_API_KEY", "")
+        api_key = api_key or clean_api_key(os.getenv("OPENROUTER_API_KEY", ""))
         if not api_key:
             raise ValueError("OpenRouter translation requires OPENROUTER_API_KEY")
         from langchain_openai import ChatOpenAI
@@ -988,7 +1058,7 @@ def get_translation_llm(provider: str | None = None, model: str | None = None,
                                                    os.getenv("OPENROUTER_MODEL", OPENROUTER_DEFAULT_MODEL)),
                           temperature=0, api_key=api_key, base_url=OPENROUTER_BASE_URL,
                           timeout=float(os.getenv("TRANSLATION_TIMEOUT_SECONDS", "45")))
-    api_key = api_key or os.getenv("OPENAI_API_KEY", "")
+    api_key = api_key or clean_api_key(os.getenv("OPENAI_API_KEY", ""))
     if provider == "tutor":
         return None
     if provider == "auto":

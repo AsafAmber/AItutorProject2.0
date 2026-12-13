@@ -170,8 +170,10 @@ def test_allowed_answer_and_week_change(app_env):
     assert 'Dijkstra' in app.session_state.display[-1]['content']
     week_select = next(s for s in app.selectbox if s.label == 'Week / tutorial')
     week_select.set_value('tutorial_1').run()
-    assert app.session_state.history == []
-    assert app.session_state.display == []
+    # Each tutorial keeps its own saved chat: going back shows week 1's chat only.
+    assert [m.content for m in app.session_state.history][0] == 'What is an algorithm?'
+    assert len(app.session_state.history) == 2
+    assert not any('Dijkstra' in m['content'] for m in app.session_state.display)
 
 
 def test_scope_failure_does_not_generate(app_env, monkeypatch):
@@ -507,3 +509,93 @@ def test_translation_failure_details_survive_chat_rerun(app_env, monkeypatch, st
     app.run()
     assert any('protected formula' in item.value for item in app.text)
     assert any('Translation error' in item.label for item in app.expander)
+
+
+# ── Professor feedback (Dec 2026) ────────────────────────────────────────────
+
+def _use_cloud_model(app):
+    next(s for s in app.selectbox if s.label == 'Provider').set_value('openai').run()
+    keys = [t for t in app.text_input if t.key == 'openai_key']
+    if keys:
+        keys[0].set_value('sk-test').run()
+
+
+def test_cloud_model_answers_hebrew_directly_without_translating_the_answer(app_env, monkeypatch):
+    app, llm, _ = app_env
+    monkeypatch.setattr(rag, 'translate_with_fallback',
+                        lambda *a, **kw: pytest.fail('cloud models must not use the translation round trip'))
+    searched = []
+    def search_phrase(text, target, translator, progress=None):
+        searched.append((text, target))
+        return 'What is an algorithm?'
+    monkeypatch.setattr(rag, 'translate', search_phrase)
+    llm.answer = 'אלגוריתם הוא סדרה סופית של צעדים. (Source 1)'
+    _use_cloud_model(app)
+    app.chat_input[0].set_value('מהו אלגוריתם?').run()
+    assert not app.exception
+    assert searched == [('מהו אלגוריתם?', 'en')]
+    assert 'Write your whole reply in clear, natural Hebrew' in llm.messages[0].content
+    assert 'מהו אלגוריתם?' in llm.messages[-1].content
+    assert app.session_state.display[-1]['content'].strip() == 'אלגוריתם הוא סדרה סופית של צעדים. (מקור 1)'
+    assert app.session_state.display[-1]['rtl']
+    assert not app.session_state.display[-1]['translation_error']
+    assert app.session_state.history
+
+
+def test_cloud_hebrew_answer_survives_a_failed_search_translation(app_env, monkeypatch):
+    app, llm, retriever = app_env
+    def broken(*args, **kwargs):
+        raise UnicodeEncodeError('ascii', 'Bearer דל', 7, 9, 'ordinal not in range(128)')
+    monkeypatch.setattr(rag, 'translate', broken)
+    llm.answer = 'אלגוריתם הוא סדרה סופית של צעדים. (Source 1)'
+    _use_cloud_model(app)
+    app.chat_input[0].set_value('מהו אלגוריתם?').run()
+    assert not app.exception
+    assert llm.calls == 1
+    assert 'מהו אלגוריתם' in retriever.last_query
+    assert app.session_state.display[-1]['content'].startswith('אלגוריתם')
+    assert not app.session_state.display[-1]['translation_error']
+
+
+def test_cloud_hebrew_answer_still_blocks_named_future_topics(app_env, monkeypatch):
+    app, llm, _ = app_env
+    monkeypatch.setattr(rag, 'translate', lambda *a, **kw: 'What is an algorithm?')
+    llm.answer = 'אפשר להשתמש בדייקסטרה למציאת המסלול. (Source 1)'
+    _use_cloud_model(app)
+    app.chat_input[0].set_value('מהו אלגוריתם?').run()
+    assert not app.exception
+    assert '🔒' in app.session_state.display[-1]['content']
+    assert app.session_state.history == []
+
+
+@pytest.mark.parametrize('typed', ['sk-abc123', ' sk-abc123\n', '‏sk-abc123‎', '‫sk-abc123‬'])
+def test_api_key_whitespace_and_invisible_direction_marks_are_removed(typed):
+    assert rag.clean_api_key(typed) == 'sk-abc123'
+
+
+def test_api_key_typed_with_hebrew_keyboard_gives_a_clear_error():
+    with pytest.raises(rag.ApiKeyError, match='keyboard'):
+        rag.clean_api_key('דל-abc123')
+    with pytest.raises(rag.ApiKeyError):
+        rag.get_llm(provider='openai', model='gpt-4o-mini', api_key='דל-abc123')
+
+
+def test_selected_homework_problem_is_not_blocked_by_embedding_similarity():
+    """HW1 problem 5 (degree sequences): a student's own steps sound like week-6
+    graph lessons to the embedding model, but the problem is assigned in week 3."""
+    import json
+    hw = {**json.loads((rag.HERE / 'db' / 'homework.json').read_text(encoding='utf-8'))['hw_1'],
+          'problem_statements': [{'number': 5, 'pages': [2], 'text': 'Degree sequence problem.'}]}
+
+    class SimilarityGuessesWeek6(FakeRetriever):
+        def scope_check(self, text, week):
+            return True, 6
+
+    question = ('lets take D=(2,2,2) v1 will have edges to v2,v3, so v1 done and we subtract 1 '
+                'from each we left with D=(1,1)\n\nSelected homework problem: 5')
+    decision = rag.prepare_retrieval(question, 3, SimilarityGuessesWeek6(), hw)
+    assert decision.status != 'future'
+    # An explicitly named later topic is still refused.
+    decision = rag.prepare_retrieval('Can I use Dijkstra here?\n\nSelected homework problem: 5',
+                                     3, SimilarityGuessesWeek6(), hw)
+    assert decision.status == 'future' and decision.future_week == 8

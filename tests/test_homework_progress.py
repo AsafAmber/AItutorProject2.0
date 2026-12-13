@@ -96,51 +96,130 @@ def test_question_navigation_and_no_homework_chips(homework_app):
     assert not app.exception
 
 
-def test_save_resume_and_opt_out(homework_app):
+def test_accounts_hash_passwords_and_encrypt_api_keys(tmp_path):
+    import user_store
+    secret = user_store.create_account("Dana_1", "secret123", tmp_path)
+    raw = next(tmp_path.glob("*.json")).read_text(encoding="utf-8")
+    assert "secret123" not in raw
+    progress = {"assignment": "hw_1", "question": 2, "completed": {"hw_1:x": [2]},
+                "conversations": {"c1": {"display": [{"role": "user", "content": "שלום"}],
+                                         "history": [{"role": "user", "content": "שלום"}]}}}
+    user_store.save("dana_1", secret, progress, {"openai_key": "sk-123", "other": "x"},
+                    {"remember_api_keys": True}, tmp_path)
+    raw = next(tmp_path.glob("*.json")).read_text(encoding="utf-8")
+    assert "sk-123" not in raw  # encrypted with a key derived from the password
+    # Usernames ignore letter case; the right password unlocks everything.
+    again = user_store.sign_in("DANA_1", "secret123", tmp_path)
+    loaded, keys, settings = user_store.load("dana_1", again, tmp_path)
+    assert loaded["question"] == 2 and loaded["completed"] == {"hw_1:x": [2]}
+    assert loaded["conversations"]["c1"]["display"][0]["content"] == "שלום"
+    assert keys == {"openai_key": "sk-123"}
+    assert settings == {"remember_api_keys": True}
+
+
+def test_account_errors(tmp_path):
+    import user_store
+    user_store.create_account("dana", "secret123", tmp_path)
+    for call, args, reason in [
+        (user_store.create_account, ("dana", "other123"), "taken"),
+        (user_store.create_account, ("x", "secret123"), "bad_username"),
+        (user_store.create_account, ("noa", "123"), "short_password"),
+        (user_store.sign_in, ("dana", "wrong-password"), "wrong_login"),
+        (user_store.sign_in, ("nobody", "secret123"), "wrong_login"),
+    ]:
+        with pytest.raises(user_store.AccountError, match=reason):
+            call(*args, tmp_path)
+
+
+def test_damaged_saved_data_is_reset_not_fatal(tmp_path):
+    import json
+    import user_store
+    secret = user_store.create_account("dana", "secret123", tmp_path)
+    path = next(tmp_path.glob("*.json"))
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record.update(progress={"question": "two"}, api_keys="not-encrypted")
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert user_store.load("dana", secret, tmp_path) == (
+        {"conversations": {}, "completed": {}}, {}, {"remember_api_keys": True})
+
+
+def _account_app(monkeypatch, tmp_path):
     from streamlit.testing.v1 import AppTest
-    app, directory = homework_app
+    import rag_engine as rag
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("UI_LANGUAGE", "en")
+    monkeypatch.setenv("TUTOR_USER_DIR", str(tmp_path))
+    monkeypatch.delenv("TUTOR_DATABASE_URL", raising=False)
+    monkeypatch.delenv("HOMEWORK_PROGRESS_DATABASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(rag, "HybridRetriever", lambda: SimpleNamespace(chunks={}))
+    return AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30).run()
+
+
+def _sign(app, name, password, button):
+    app.text_input(key="login_name").set_value(name)
+    app.text_input(key="login_password").set_value(password)
+    app.button(key=button).click().run()
+    assert not app.exception
+
+
+def test_chat_homework_progress_and_key_come_back_after_signing_in(monkeypatch, tmp_path):
+    """No resume codes: signing in on a new visit restores everything."""
+    app = _account_app(monkeypatch, tmp_path)
+    _sign(app, "dana", "secret123", "sign_up")
+    assert app.session_state.account[0] == "dana"
+    app.radio(key="study_mode").set_value("homework").run()
     app.radio(key="hw_question").set_value(2).run()
     app.checkbox[0].check().run()
     app.session_state.display = [{"role": "user", "content": "Saved question", "rtl": False}]
-    app.toggle(key="save_hw_widget").set_value(True).run()
+    app.text_input(key="openai_key").set_value("sk-remembered").run()
     assert not app.exception
-    code = app.session_state.hw_resume_code
-    assert _read(code, directory)["question"] == 2
-    fresh = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=30).run()
-    fresh.radio(key="study_mode").set_value("homework").run()
-    next(t for t in fresh.text_input if t.label == "Resume code").set_value(code)
-    next(b for b in fresh.button if b.label == "Resume").click().run()
-    assert not fresh.exception
+
+    fresh = _account_app(monkeypatch, tmp_path)
+    assert fresh.session_state.display == []
+    _sign(fresh, "dana", "secret123", "sign_in")
+    assert fresh.radio(key="study_mode").value == "homework"
     assert fresh.radio(key="hw_question").value == 2
     assert fresh.checkbox[0].value
     assert fresh.session_state.display[0]["content"] == "Saved question"
-    fresh.radio(key="study_mode").set_value("learn").run()
-    fresh.radio(key="study_mode").set_value("homework").run()
-    assert fresh.toggle(key="save_hw_widget").value
-    fresh.toggle(key="save_hw_widget").set_value(False).run()
-    assert not fresh.exception
-    assert not saves.save_path(code, directory).exists()
+    assert fresh.text_input(key="openai_key").value == "sk-remembered"
+    # No resume code or backup controls are shown any more.
+    assert not any("Resume" in t.label for t in fresh.text_input)
+    assert not any(b.label in ("Resume", "Restore backup") for b in fresh.button)
+
+    # Turning "remember" off removes the key from the account.
+    fresh.toggle(key="remember_api_keys").set_value(False).run()
+    third = _account_app(monkeypatch, tmp_path)
+    _sign(third, "dana", "secret123", "sign_in")
+    assert third.text_input(key="openai_key").value == ""
+    assert third.session_state.display[0]["content"] == "Saved question"
 
 
-def test_restore_portable_backup_without_server_storage(homework_app, monkeypatch):
-    import streamlit as st
-
-    app, directory = homework_app
-    app.radio(key="hw_question").set_value(2).run()
-    app.checkbox[0].check().run()
-    app.session_state.display = [{"role": "user", "content": "Portable question", "rtl": False}]
+def test_wrong_password_shows_error_and_sign_out_clears_the_session(monkeypatch, tmp_path):
+    app = _account_app(monkeypatch, tmp_path)
+    _sign(app, "dana", "secret123", "sign_up")
+    app.session_state.display = [{"role": "user", "content": "Private chat", "rtl": False}]
     app.run()
-    payload = saves.encode_progress(app.session_state.hw_progress).encode("utf-8")
-    upload = SimpleNamespace(size=len(payload), getvalue=lambda: payload)
-    monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: upload)
-    app.radio(key="hw_question").set_value(3).run()
-    next(b for b in app.button if b.label == "Restore backup").click().run()
+    app.button(key="sign_out").click().run()
     assert not app.exception
-    assert app.radio(key="hw_question").value == 2
-    assert app.checkbox[0].value
-    assert app.session_state.display[0]["content"] == "Portable question"
-    assert not app.toggle(key="save_hw_widget").value
-    assert not list(directory.glob("*.json"))
+    assert "account" not in app.session_state
+    assert app.session_state.display == []
+    _sign(app, "dana", "nope-nope", "sign_in")
+    assert any("Wrong username or password" in e.value for e in app.error)
+    assert app.session_state.display == []
+
+
+def test_delete_all_saved_chats(monkeypatch, tmp_path):
+    import user_store
+    app = _account_app(monkeypatch, tmp_path)
+    _sign(app, "dana", "secret123", "sign_up")
+    app.session_state.display = [{"role": "user", "content": "Old chat", "rtl": False}]
+    app.run()
+    next(b for b in app.button if b.label == "Delete all saved chats").click().run()
+    assert not app.exception
+    assert app.session_state.display == []
+    secret = user_store.sign_in("dana", "secret123", tmp_path)
+    assert "Old chat" not in str(user_store.load("dana", secret, tmp_path)[0])
 
 
 def test_generic_help_uses_sidebar_problem(homework_app, monkeypatch):
@@ -233,3 +312,14 @@ def test_answer_body_citations_expand_without_changing_history(homework_app, mon
     app.radio(key='hw_question').set_value(1).run()
     assert not app.exception
     assert any('Use the definition' in m.value and 'Tutorial 1 — pages 4–5' in m.value for m in app.markdown)
+
+
+def test_learn_chat_is_restored_on_sign_in_not_overwritten_by_empty_guest_chat(monkeypatch, tmp_path):
+    app = _account_app(monkeypatch, tmp_path)
+    _sign(app, "noa", "secret123", "sign_up")
+    app.run()
+    app.session_state.display = [{"role": "user", "content": "Learn chat", "rtl": False}]
+    app.run()
+    fresh = _account_app(monkeypatch, tmp_path)  # a guest page with an empty chat
+    _sign(fresh, "noa", "secret123", "sign_in")
+    assert fresh.session_state.display[0]["content"] == "Learn chat"
